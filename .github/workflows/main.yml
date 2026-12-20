@@ -1,0 +1,140 @@
+name: Miatoll Port-Mation
+run-name: ${{ github.event.inputs.build_name }}
+
+# Builds a miatoll port with xdkit (gitlab.com/lazyexec/xdkit):
+#   xdkit rom build <recipe> <ota_url>
+# xdkit and the vendor trees are private GitLab repos, read over SSH with the
+# XDKIT_DEPLOY_KEY secret (a read-only deploy key on both repos).
+# Optional secrets: PIXELDRAIN_API_KEY uploads the zip to pixeldrain;
+# TELEGRAM_BOT_TOKEN + TELEGRAM_CHANNEL_ID announce it on Telegram.
+# The repo is public, so the run log stays quiet: xdkit's output never reaches it.
+# A failed build sends its own log to Telegram (xdkit --post / --report).
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_name:
+        description: 'Input Job Name'
+        required: true
+        default: 'Miatoll Port-Mation'
+
+      ota_url:
+        description: 'OTA full zip URL'
+        required: true
+
+      xdkit_branch:
+        description: 'xdkit branch to clone'
+        required: true
+        default: 'beta'
+
+      build_selection:
+        description: 'Select The Recipe To Build'
+        required: true
+        type: choice
+        options:
+          - miatoll_hyper_cn
+          - miatoll_hyper_global
+          - miatoll_oplus_cn
+          - miatoll_oplus_global
+          - miatoll_moto_cn
+          - miatoll_hyper_xiaomieu
+
+      kernel:
+        description: 'AnyKernel3 zip URL for the boot.img (optional)'
+        required: false
+        default: ''
+
+      fs:
+        description: 'Partition filesystem (erofs needs an erofs kernel)'
+        required: true
+        type: choice
+        default: ext4
+        options: [ext4, erofs]
+
+      selinux:
+        description: 'SELinux mode'
+        required: true
+        type: choice
+        default: enforcing
+        options: [enforcing, permissive]
+
+      sysposed:
+        description: 'Build SysPosed (system-wide Xposed) into the ROM'
+        required: true
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: ${{ github.event.inputs.build_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      TZ: Asia/Dhaka
+      BUILD_ROOT: /mnt/build
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af > /dev/null 2>&1 || true
+          sudo mkdir -p "$BUILD_ROOT" && sudo chown "$USER" "$BUILD_ROOT"
+          df -h / /mnt
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends \
+            zstd zip unzip e2fsprogs openjdk-17-jre-headless python3-venv qemu-user aria2 > /dev/null
+
+      - name: Set up GitLab deploy key
+        env:
+          DEPLOY_KEY: ${{ secrets.XDKIT_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 gitlab.com >> ~/.ssh/known_hosts 2> /dev/null
+          # xdkit clones its vendor trees over https; send the GitLab ones through SSH
+          git config --global url."git@gitlab.com:".insteadOf "https://gitlab.com/"
+
+      - name: Clone xdkit
+        env:
+          XDKIT_BRANCH: ${{ github.event.inputs.xdkit_branch }}
+        run: |
+          git clone -q --depth 1 -b "$XDKIT_BRANCH" git@gitlab.com:lazyexec/xdkit.git xdkit
+          git -C xdkit log -1 --format='xdkit %h'
+
+      - name: Install xdkit
+        working-directory: xdkit
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q -e . > /dev/null 2>&1
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Build ROM
+        working-directory: xdkit
+        env:
+          OTA_URL: ${{ github.event.inputs.ota_url }}
+          SELECTION: ${{ github.event.inputs.build_selection }}
+          KERNEL: ${{ github.event.inputs.kernel }}
+          FS: ${{ github.event.inputs.fs }}
+          SELINUX: ${{ github.event.inputs.selinux }}
+          SYSPOSED: ${{ github.event.inputs.sysposed }}
+          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: |
+          recipe="${SELECTION//_/-}"
+          args=(--root "$BUILD_ROOT" --fs "$FS" --selinux "$SELINUX")
+          if [ -n "$KERNEL" ]; then args+=(--kernel "$KERNEL"); fi
+          if [ "$SYSPOSED" = "true" ]; then args+=(--sysposed); fi
+          if [ -n "$PIXELDRAIN_API_KEY" ]; then args+=(--upload); fi
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHANNEL_ID" ]; then args+=(--post); fi
+          echo "xdkit rom build $recipe <ota> ${args[*]}"
+          # no build output here: the log would show every fix the recipe applies
+          if ! xdkit rom build "$recipe" "$OTA_URL" "${args[@]}" > /dev/null 2>&1; then
+            echo "::error::build failed; the log went to Telegram"
+            exit 1
+          fi
+          echo "build done"
