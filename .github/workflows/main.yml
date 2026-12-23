@@ -64,6 +64,11 @@ on:
         type: boolean
         default: false
 
+      flags:
+        description: 'Recipe flags, space separated (miatoll_hyper_global: google-dialer keeps Google Phone, Contacts and Messages)'
+        required: false
+        default: ''
+
 jobs:
   build:
     name: ${{ github.event.inputs.build_name }}
@@ -121,6 +126,8 @@ jobs:
           FS: ${{ github.event.inputs.fs }}
           SELINUX: ${{ github.event.inputs.selinux }}
           SYSPOSED: ${{ github.event.inputs.sysposed }}
+          XDKIT_BRANCH: ${{ github.event.inputs.xdkit_branch }}
+          FLAGS: ${{ github.event.inputs.flags }}
           PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
@@ -129,11 +136,18 @@ jobs:
           args=(--root "$BUILD_ROOT" --fs "$FS" --selinux "$SELINUX")
           if [ -n "$KERNEL" ]; then args+=(--kernel "$KERNEL"); fi
           if [ "$SYSPOSED" = "true" ]; then args+=(--sysposed); fi
+          read -ra flags <<< "${FLAGS//,/ }"
+          for flag in "${flags[@]}"; do args+=("--flag=$flag"); done
           if [ -n "$PIXELDRAIN_API_KEY" ]; then args+=(--upload); fi
           if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHANNEL_ID" ]; then args+=(--post); fi
           echo "xdkit rom build $recipe <ota> ${args[*]}"
           # no build output here: the log would show every fix the recipe applies
-          if ! xdkit rom build "$recipe" "$OTA_URL" "${args[@]}" > /dev/null 2>&1; then
+          code=0
+          xdkit rom build "$recipe" "$OTA_URL" "${args[@]}" > /dev/null 2>&1 || code=$?
+          if [ "$code" = 2 ]; then   # refused before the build began, so there is no log
+            echo "::error::xdkit $XDKIT_BRANCH does not know one of these options: ${args[*]}"
+            exit 1
+          elif [ "$code" != 0 ]; then
             echo "::error::build failed; the log went to Telegram"
             exit 1
           fi
